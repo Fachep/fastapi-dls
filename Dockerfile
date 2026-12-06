@@ -1,21 +1,55 @@
-FROM python:3.12-alpine
+# syntax=docker/dockerfile:1
 
-ARG VERSION
+ARG PYTHON_VERSION=3.12
+FROM python:${PYTHON_VERSION}-slim
+
+# Python runtime
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_ROOT_USER_ACTION=ignore
+
+# Build metadata
+ARG VERSION=dev
 ARG COMMIT=""
-RUN echo -e "VERSION=$VERSION\nCOMMIT=$COMMIT" > /version.env
+ARG PYPI_MIRROR=https://mirrors.cernet.edu.cn/pypi/web/simple
 
+ENV APP_VERSION=${VERSION} \
+    APP_COMMIT=${COMMIT}
+
+WORKDIR /app
+
+# Install Python dependencies first for better layer caching
 COPY requirements.txt /tmp/requirements.txt
 
-RUN apk update \
- && apk add --no-cache --virtual build-deps gcc g++ python3-dev musl-dev pkgconfig \
- && apk add --no-cache curl postgresql postgresql-dev mariadb-dev sqlite-dev \
- && pip install --no-cache-dir --upgrade uvicorn \
- && pip install --no-cache-dir psycopg2==2.9.10 mysqlclient==2.2.7 pysqlite3==0.5.4 \
- && pip install --no-cache-dir -r /tmp/requirements.txt \
- && apk del build-deps
+RUN python -m pip install -i "${PYPI_MIRROR}" --upgrade pip \
+    && python -m pip install -i "${PYPI_MIRROR}" -r /tmp/requirements.txt \
+    && rm -f /tmp/requirements.txt
 
-COPY app /app
+# Copy application
+COPY app/ /app/
 COPY README.md /README.md
 
-HEALTHCHECK --start-period=30s --interval=10s --timeout=5s --retries=3 CMD curl --insecure --fail https://localhost/-/health || exit 1
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "443", "--app-dir", "/app", "--proxy-headers", "--ssl-keyfile", "/app/cert/webserver.key", "--ssl-certfile", "/app/cert/webserver.crt"]
+# Create non-root user
+RUN groupadd --system app \
+    && useradd --system \
+       --gid app \
+       --home-dir /nonexistent \
+       --no-create-home \
+       app \
+    && mkdir -p /app/data \
+    && chown -R app:app /app
+
+USER app
+
+EXPOSE 8000
+
+HEALTHCHECK \
+    --start-period=30s \
+    --interval=30s \
+    --timeout=5s \
+    --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/-/health', timeout=3)" || exit 1
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--app-dir", "/app", "--proxy-headers"]
